@@ -19,7 +19,8 @@
   #hint{position:absolute;inset:auto 0 0 0;padding:8px 12px;background:linear-gradient(transparent,#000c);font-size:13px;text-align:center}
   #sugg{margin:10px 0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;display:flex;align-items:center;gap:12px}
   #suggBig{font-size:30px;font-weight:800;letter-spacing:1px;direction:ltr;min-width:110px;text-align:center;color:var(--acc)}
-  #suggTxt{font-size:15px;line-height:1.5} #evalTxt{font-size:12px;color:var(--mut)}
+  #suggTxt{font-size:15px;line-height:1.5}
+  #choices button{font-size:17px;font-weight:700;direction:ltr;background:#1d3a2f;border-color:var(--acc)} #evalTxt{font-size:12px;color:var(--mut)}
   .row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
   button,select{background:#232836;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font:inherit;font-size:14px;cursor:pointer}
   button.pri{background:var(--acc);color:#04120c;border-color:var(--acc);font-weight:700}
@@ -62,7 +63,8 @@
 
   <div id="sugg">
     <div id="suggBig">—</div>
-    <div><div id="suggTxt">أي حركة يسويها خصمك تنقرأ تلقائياً وأقولك وين تحرّك.</div><div id="evalTxt"></div></div>
+    <div style="flex:1"><div id="suggTxt">أي حركة يسويها خصمك تنقرأ تلقائياً وأقولك وين تحرّك.</div><div id="evalTxt"></div>
+      <div id="choices" class="row hide"></div></div>
   </div>
 
   <div class="card">
@@ -165,7 +167,8 @@ function sortedCorners(){const cx=corners.reduce((a,p)=>a+p[0],0)/4, cy=corners.
 function rebuildManual(){if(!manual())return;Hd=null;const P=sortedCorners();H=homography(B4,B4.map((_,i)=>P[(i+rot)%4]));ref=null;prev=null;}
 
 // ---------- OpenCV + board fingerprint ----------
-let cvOK=false, tpl=null, orbF=null, bf=null;
+let cvOK=false, tpl=null, tpls=[], orbF=null, bf=null;
+const DEFAULT_TPLS=['board-template.jpg','board-template-2.jpg'];
 function loadScript(u){return new Promise((res,rej)=>{const s=document.createElement('script');s.src=u;s.async=true;s.onload=res;s.onerror=rej;document.head.appendChild(s);});}
 async function initCV(){
   pill('يحمّل محرك الرؤية…','warn');
@@ -176,17 +179,21 @@ async function initCV(){
     if(window.cv&&cv.Mat&&cv.ORB){res();return;}if(Date.now()-t0>60000){res();return;}setTimeout(chk,100);})();});
   if(!(window.cv&&cv.Mat)){pill('ما تحمّل محرك الرؤية — استخدم الضبط اليدوي','bad');return;}
   orbF=new cv.ORB(1000);bf=new cv.BFMatcher(cv.NORM_HAMMING,false);cvOK=true;
-  await loadTemplate(localStorage.getItem('chesscam.tpl')||'board-template.jpg');
+  await loadTemplates();
   pill('جاهز','ok');
 }
-function loadTemplate(url){return new Promise(res=>{const im=new Image();im.crossOrigin='anonymous';im.onload=()=>{
+// several fingerprints of the same board (different angles/occlusion); a saved one from the live camera is added on top
+function oneTemplate(url){return new Promise(res=>{const im=new Image();im.crossOrigin='anonymous';im.onload=()=>{
   const c=document.createElement('canvas');c.width=TPL_W;c.height=TPL_W;c.getContext('2d').drawImage(im,0,0,TPL_W,TPL_W);
   const m=cv.imread(c),g=new cv.Mat();cv.cvtColor(m,g,cv.COLOR_RGBA2GRAY);
-  const orbT=new cv.ORB(1500),kp=new cv.KeyPointVector(),des=new cv.Mat(),none=new cv.Mat();
-  orbT.detectAndCompute(g,none,kp,des);
-  if(tpl){tpl.kp.delete();tpl.des.delete();}
-  tpl={kp,des,n:kp.size()};m.delete();g.delete();none.delete();orbT.delete();
-  $('tplImg').src=url;res();};im.onerror=()=>res();im.src=url;});}
+  const orbT=new cv.ORB(1000),kp=new cv.KeyPointVector(),des=new cv.Mat(),none=new cv.Mat();
+  orbT.detectAndCompute(g,none,kp,des);m.delete();g.delete();none.delete();orbT.delete();
+  res({kp,des,n:kp.size(),url});};im.onerror=()=>res(null);im.src=url;});}
+async function loadTemplates(){
+  const custom=localStorage.getItem('chesscam.tpl');
+  const list=(await Promise.all([...(custom?[custom]:[]),...DEFAULT_TPLS].map(oneTemplate))).filter(Boolean);
+  tpls.forEach(t=>{t.kp.delete();t.des.delete();});tpls=list;tpl=tpls[0]||null;
+  if(tpl)$('tplImg').src=tpl.url;}
 // canonical board coords -> template px
 const tplPt=(u,v)=>[TPL_M+u*TPL_S,TPL_M+(8-v)*TPL_S];
 function track(img){
@@ -195,11 +202,11 @@ function track(img){
   orbF.detectAndCompute(g,none,kp,des);g.delete();none.delete();
   let ok=false;
   if(des.rows>=12){
-    const mv=new cv.DMatchVectorVector();bf.knnMatch(tpl.des,des,mv,2);
     const sp=[],dp=[];
-    for(let i=0;i<mv.size();i++){const m=mv.get(i);if(m.size()<2){m.delete();continue;}const a=m.get(0),b=m.get(1);
-      if(a.distance<0.8*b.distance){const p=tpl.kp.get(a.queryIdx).pt,q=kp.get(a.trainIdx).pt;sp.push(p.x,p.y);dp.push(q.x,q.y);}m.delete();}
-    mv.delete();
+    for(const T of tpls){const mv=new cv.DMatchVectorVector();bf.knnMatch(T.des,des,mv,2);
+      for(let i=0;i<mv.size();i++){const m=mv.get(i);if(m.size()<2){m.delete();continue;}const a=m.get(0),b=m.get(1);
+        if(a.distance<0.8*b.distance){const p=T.kp.get(a.queryIdx).pt,q=kp.get(a.trainIdx).pt;sp.push(p.x,p.y);dp.push(q.x,q.y);}m.delete();}
+      mv.delete();}
     if(sp.length>=24){
       const sM=cv.matFromArray(sp.length/2,1,cv.CV_32FC2,sp),dM=cv.matFromArray(dp.length/2,1,cv.CV_32FC2,dp),mask=new cv.Mat();
       const Hm=cv.findHomography(sM,dM,cv.RANSAC,5,mask);
@@ -248,7 +255,7 @@ view.addEventListener('pointerdown',e=>{if(!src)return;const p=evPt(e);
   hint(corners.length<4?`ضبط يدوي: ${corners.length}/4 زوايا`:'ضبط يدوي — تأكد إن a1 عند زاوية الأبيض اليسار وإلا اضغط «قلب الاتجاه»');});
 view.addEventListener('pointermove',e=>{if(drag<0)return;corners[drag]=evPt(e);rebuildManual();});
 view.addEventListener('pointerup',()=>{drag=-1;});
-$('btnRot').onclick=()=>{if(manual()){rot=(rot+2)%4;rebuildManual();}else{flip=!flip;trackC=null;}refreshRef=true;};
+$('btnRot').onclick=()=>{if(manual()){rot=(rot+2)%4;rebuildManual();}else{flip=!flip;trackC=null;}refreshRef=true;stableCount=0;};
 $('btnClear').onclick=()=>{corners=[];H=null;trackC=null;ref=null;hint('رجعنا للتلقائي — وجّه الكاميرا على الرقعة');};
 
 // ---------- save fingerprint ----------
@@ -262,9 +269,9 @@ $('btnSaveTpl').onclick=()=>{
   const oc=document.createElement('canvas');cv.imshow(oc,out);const url=oc.toDataURL('image/jpeg',0.88);
   [m,sM,dM,T,out].forEach(x=>x.delete());
   try{localStorage.setItem('chesscam.tpl',url);}catch(e){}
-  loadTemplate(url).then(()=>{corners=[];flip=false;trackC=null;pill('انحفظت البصمة ✔','ok');});
+  loadTemplates().then(()=>{corners=[];flip=false;trackC=null;pill('انحفظت البصمة ✔','ok');});
 };
-$('btnResetTpl').onclick=()=>{localStorage.removeItem('chesscam.tpl');if(cvOK)loadTemplate('board-template.jpg').then(()=>pill('رجعت البصمة الأصلية','ok'));};
+$('btnResetTpl').onclick=()=>{localStorage.removeItem('chesscam.tpl');if(cvOK)loadTemplates().then(()=>pill('رجعت البصمة الأصلية','ok'));};
 
 // ---------- drawing ----------
 function toView(u,v){const[x,y]=hp((!manual()&&Hd)||H,u,v);return[x*view.width,y*view.height];}
@@ -293,10 +300,16 @@ function arrow(p,q,k){const ang=Math.atan2(q[1]-p[1],q[0]-p[0]),hl=26*k+8,w=10*k
   vctx.beginPath();vctx.arc(...p,w*0.9,0,7);vctx.fill();}
 
 // ---------- square features (board space, so camera motion cancels out) ----------
-function features(d){const out=[];const G=5;
+// Each square is sampled on its half nearest the camera (image-down), where the piece's base stands;
+// the far half is often covered by the tall piece standing in front of it.
+function nearDir(cx,cy){const p0=hp(H,cx,cy),pu=hp(H,cx+.01,cy),pv=hp(H,cx,cy+.01);
+  const a=(pu[0]-p0[0])*PW,b=(pv[0]-p0[0])*PW,c=(pu[1]-p0[1])*PH,e=(pv[1]-p0[1])*PH;const det=a*e-b*c;
+  if(Math.abs(det)<1e-9)return[0,0];let du=-b/det,dv=a/det;const L=Math.hypot(du,dv)||1;return[du/L,dv/L];}
+function features(d){const out=[];const G=5,OFF=0.14,RAD=0.22;
   for(let s=0;s<64;s++){const f=s%8,r=s>>3,v=new Float32Array(G*G*3);let k=0;
+    const[nu,nv]=nearDir(f+.5,r+.5);const cu=f+.5+OFF*nu,cv=r+.5+OFF*nv;
     for(let i=0;i<G;i++)for(let j=0;j<G;j++){
-      const[x,y]=hp(H,f+0.25+0.5*i/(G-1),r+0.25+0.5*j/(G-1));
+      const[x,y]=hp(H,cu-RAD+2*RAD*i/(G-1),cv-RAD+2*RAD*j/(G-1));
       const cx=Math.round(x*PW),cy=Math.round(y*PH);let R=0,Gg=0,Bb=0,n=0;
       for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const px=cx+dx*2,py=cy+dy*2;if(px<0||py<0||px>=PW||py>=PH)continue;
         const o=(py*PW+px)*4;R+=d[o];Gg+=d[o+1];Bb+=d[o+2];n++;}
@@ -312,7 +325,9 @@ function process(now){
     pctx.drawImage(src,0,0,PW,PH);const img=pctx.getImageData(0,0,PW,PH);
     if(!manual()){
       if(!cvOK||!tpl){return;}
-      if(track(img)){tracked=true;lastTrackT=now;if(!running)hint('لقيت اللوح ✔ — اضغط «ابدأ المتابعة»');}
+      if(track(img)){tracked=true;lastTrackT=now;
+        if(!running){const g=geometry();const avg=g.reduce((a,x)=>a+x.disp,0)/64;
+          hint(avg>1.1?'لقيت اللوح ✔ — بس الجوال واطي: ارفعه شوي فوق الرقعة عشان القراءة تكون أدق':'لقيت اللوح ✔ — اضغط «ابدأ المتابعة»');}}
       else{if(now-lastTrackT>500){tracked=false;stableCount=0;trackC=null;if(running)pill('ما أشوف اللوح','bad');else hint('أدوّر على اللوح… خلّه كامل داخل الصورة');}return;}
     }
     if(!running||!H)return;
@@ -323,16 +338,48 @@ function process(now){
     if(stableCount===STABLE_N)onStable(f);
   }finally{busy=false;}
 }
-function affected(m){const S=[m.from,m.to];const rk=m.from[1];
-  if(m.flags.includes('k'))S.push('h'+rk,'f'+rk);
-  if(m.flags.includes('q'))S.push('a'+rk,'d'+rk);
-  if(m.flags.includes('e'))S.push(m.to[0]+m.from[1]);
-  return S.map(sqIdx);}
+// ---- camera-angle aware move matching ----
+// A piece hides part of the square(s) behind it (away from the camera). From the homography we estimate,
+// per square, which square is "behind" and how far a piece's silhouette reaches (0 when filmed from above).
+const PH_H={p:1.0,n:1.3,b:1.5,r:1.2,q:1.7,k:1.9};
+function geometry(){const g=[];
+  for(let s=0;s<64;s++){const f=s%8,r=s>>3,cx=f+.5,cy=r+.5;
+    const[du,dv]=nearDir(cx,cy);
+    const p0=hp(H,cx,cy),pa=hp(H,cx+du*.3,cy+dv*.3),pb=hp(H,cx-dv*.3,cy+du*.3);
+    const la=Math.hypot((pa[0]-p0[0])*PW,(pa[1]-p0[1])*PH),lb=Math.hypot((pb[0]-p0[0])*PW,(pb[1]-p0[1])*PH);
+    const rho=Math.min(1,Math.max(0.15,la/(lb||1)));const disp=Math.sqrt(1-rho*rho)/rho;   // squares per unit piece height
+    let sf=0,sr=0;if(Math.abs(du)>=Math.abs(dv))sf=-Math.sign(du);else sr=-Math.sign(dv);
+    const beh=k=>{const ff=f+sf*k,rr=r+sr*k;return(ff<0||ff>7||rr<0||rr>7)?-1:rr*8+ff;};
+    g.push({disp,b1:beh(1),b2:beh(2)});}
+  return g;}
+function addFoot(W,geo,sq,type){const s=sqIdx(sq),G=geo[s],h=PH_H[type]||1.2;W[s]=1;
+  const reach=G.disp*h+0.4;if(G.b1>=0)W[G.b1]=Math.max(W[G.b1],Math.min(1,reach));if(G.b2>=0)W[G.b2]=Math.max(W[G.b2],Math.min(1,Math.max(0,reach-1)));}
+function footprint(seq,geo){const W=new Float32Array(64),prim=[];
+  for(const m of seq){const rk=m.from[1];
+    addFoot(W,geo,m.from,m.piece);addFoot(W,geo,m.to,m.promotion||m.piece);if(m.captured)addFoot(W,geo,m.to,m.captured);prim.push(m.to);
+    if(m.flags.includes('k')){addFoot(W,geo,'h'+rk,'r');addFoot(W,geo,'f'+rk,'r');}
+    if(m.flags.includes('q')){addFoot(W,geo,'a'+rk,'r');addFoot(W,geo,'d'+rk,'r');}
+    if(m.flags.includes('e'))addFoot(W,geo,m.to[0]+m.from[1],'p');}
+  return{W,prim};}
+// how much each square is hidden behind the pieces standing in front of it (current position)
+function hiddenMap(geo){const hid=new Float32Array(64);const bd=chess.board();
+  for(let r=0;r<8;r++)for(let f=0;f<8;f++){const p=bd[7-r][f];if(!p)continue;const s=r*8+f,G=geo[s],reach=G.disp*(PH_H[p.type]||1.2)+0.4*Math.min(1,G.disp*2);
+    if(G.b1>=0)hid[G.b1]=Math.max(hid[G.b1],Math.min(1,reach));if(G.b2>=0)hid[G.b2]=Math.max(hid[G.b2],Math.min(1,Math.max(0,reach-1)));}
+  return hid;}
+// explained change counts fully (no reward for a bigger silhouette); a predicted change on a VISIBLE square that did not happen costs
+function scoreFoot(F,n,thr,hid){const cap=thr*4;let sc=0;
+  for(let s=0;s<64;s++){const v=Math.min(n[s],cap);
+    if(F.W[s]>=0.15){sc+=v;if(n[s]<thr*0.4)sc-=0.8*thr*F.W[s]*(1-hid[s]);}
+    else if(n[s]>thr)sc-=0.6*v;}
+  for(const t of F.prim)if(n[sqIdx(t)]<thr*0.5)sc-=0.3*thr*(1-hid[sqIdx(t)]);
+  return sc;}
+function pickBest(cands){let best=null,second=null;for(const c of cands){if(!best||c.sc>best.sc){second=best;best=c;}else if(!second||c.sc>second.sc)second=c;}return[best,second];}
 const lum=v=>{let s=0;for(let i=0;i<v.length;i+=3)s+=v[i]+v[i+1]+v[i+2];return s/v.length;};
 function onStable(f){
+  if(choicesOpen)return;
   if(autoOrient&&!manual()&&chess.fen().split(' ')[0]===START_BOARD){autoOrient=false;
     let lo=0,hi=0;for(let s=0;s<16;s++)lo+=lum(f[s]);for(let s=48;s<64;s++)hi+=lum(f[s]);
-    if(hi>lo*1.08){flip=!flip;trackC=null;refreshRef=true;prev=null;stableCount=0;pill('عدّلت الاتجاه تلقائياً','ok');return;}}
+    if(hi>lo*1.08){flip=!flip;trackC=null;refreshRef=true;stableCount=0;prev=null;stableCount=0;pill('عدّلت الاتجاه تلقائياً','ok');return;}}
   autoOrient=false;
   if(refreshRef||!ref){ref=f;refreshRef=false;pill('يراقب 👀','ok');return;}
   const d=f.map((x,i)=>fdiff(x,ref[i]));const med=median(d);const n=d.map(x=>Math.max(0,x-med));
@@ -340,17 +387,42 @@ function onStable(f){
   const changed=n.filter(x=>x>thr).length;
   window.__last={d:d.map(Math.round),med,thr,changed};
   if(changed===0){ref=f;pill('يراقب 👀','ok');return;}
-  const legal=chess.moves({verbose:true});let best=null,second=null;
-  for(const m of legal){const S=affected(m);const inS=new Set(S);
-    if(n[sqIdx(m.from)]<thr*0.6||n[sqIdx(m.to)]<thr*0.6)continue;
-    let sc=0;S.forEach(s=>sc+=Math.min(n[s],thr*4));
-    for(let s=0;s<64;s++)if(!inS.has(s)&&n[s]>thr)sc-=0.6*Math.min(n[s],thr*4);
-    const c={m,sc};if(!best||sc>best.sc){second=best;best=c;}else if(!second||sc>second.sc)second=c;}
-  if(best&&best.sc>thr&&(!second||best.sc-second.sc>thr*0.4||(second.m.from===best.m.from&&second.m.to===best.m.to))){
-    applyMove({from:best.m.from,to:best.m.to,promotion:'q'});ref=f;}
-  else if(changed>16){pill('تغيّر كثير','warn');hint('الإضاءة أو الزاوية تغيرت كثير — اضغط «تحديث المرجع» أو سجّل الحركة يدوياً');}
+  const geo=geometry(),hid=hiddenMap(geo);
+  // a move is only possible if its start and end squares changed, unless they are hidden behind other pieces
+  const seen=(sq,k)=>{const i=sqIdx(sq);return n[i]>thr*k||hid[i]>0.5;};
+  const valid=m=>seen(m.from,0.6)&&seen(m.to,0.5);
+  const singles=chess.moves({verbose:true}).filter(valid).map(m=>({seq:[m],sc:scoreFoot(footprint([m],geo),n,thr,hid)}));
+  const[b1,s1]=pickBest(singles);
+  const clear=(b,s)=>b&&b.sc>thr&&(!s||b.sc-s.sc>thr*0.7);
+  let chosen=clear(b1,s1)?b1:null;
+  if(!chosen){   // maybe one move was missed: try two-move sequences
+    const pairs=[];
+    for(const c of singles.slice().sort((x,y)=>y.sc-x.sc).slice(0,12)){chess.move(c.seq[0]);
+      for(const m2 of chess.moves({verbose:true}).filter(valid)){const seq=[c.seq[0],m2];pairs.push({seq,sc:scoreFoot(footprint(seq,geo),n,thr,hid)});}
+      chess.undo();}
+    const[b2,s2]=pickBest(pairs);
+    if(clear(b2,s2)&&b2.sc>(b1?b1.sc:0)+thr*0.8)chosen=b2;}
+  window.__last.best=chosen&&chosen.seq.map(m=>m.san).join(' ');
+  if(chosen){for(const m of chosen.seq)applyMove({from:m.from,to:m.to,promotion:'q'});ref=f;return;}
+  // not sure: offer the few plausible moves as one-tap buttons
+  const pool=singles.slice().sort((x,y)=>y.sc-x.sc);
+  const offer=b1&&b1.sc>thr*0.5?pool.filter(c=>c.sc>=b1.sc-thr*1.5).slice(0,4):[];
+  if(offer.length){showChoices(offer);return;}
+  if(changed>16){pill('تغيّر كثير','warn');hint('الإضاءة أو الزاوية تغيرت كثير — اضغط «تحديث المرجع» أو سجّل الحركة يدوياً');}
   else{pill('ما تأكدت من الحركة','warn');hint('سجّل الحركة يدوياً على الرقعة تحت (اضغط مربعين)');}
 }
+
+let choicesOpen=false;
+function showChoices(list){choicesOpen=true;window.__choices=list.map(c=>c.seq.map(m=>m.from+m.to).join(' '));
+  const box=$('choices');box.innerHTML='';box.classList.remove('hide');
+  pill('أي حركة؟','warn');hint('ما تأكدت 100% — اختر الحركة الصحيحة من الأزرار');
+  $('suggBig').textContent='❓';$('suggTxt').textContent='وش الحركة اللي صارت؟';$('evalTxt').textContent='';
+  list.forEach(c=>{const b=document.createElement('button');b.textContent=c.seq.map(m=>m.from+'→'+m.to).join(' ، ');
+    b.onclick=()=>{closeChoices();for(const m of c.seq)applyMove({from:m.from,to:m.to,promotion:'q'},true);refreshRef=true;stableCount=0;};box.appendChild(b);});
+  const o=document.createElement('button');o.textContent='غيرها ✏️';o.style.background='#232836';o.style.borderColor='var(--line)';
+  o.onclick=()=>{closeChoices();hint('سجّل الحركة يدوياً على الرقعة تحت (اضغط مربعين)');};box.appendChild(o);
+  if(navigator.vibrate)navigator.vibrate([40,60,40]);}
+function closeChoices(){choicesOpen=false;window.__choices=null;$('choices').classList.add('hide');$('choices').innerHTML='';}
 
 // ---------- game ----------
 function applyMove(mv,manualMv){const r=chess.move(mv);if(!r)return false;lastMove=r;history.push(r.san);suggestion=null;
@@ -402,12 +474,13 @@ function renderBoard(){
   $('moveList').textContent=history.length?('الحركات: '+history.map((m,i)=>(i%2?'':((i/2+1)+'. '))+m).join(' ')):'';
 }
 function tapSq(name,r,f){
+  if(!editMode&&choicesOpen&&selSq)closeChoices();
   if(editMode){editGrid[7-r][f]=editPiece&&editPiece!=='x'?{type:editPiece[1],color:editPiece[0]}:null;renderBoard();return;}
   if(!selSq){if(chess.get(name)){selSq=name;renderBoard();}return;}
   if(selSq===name){selSq=null;renderBoard();return;}
   const ok=applyMove({from:selSq,to:name,promotion:'q'},true);
   if(!ok&&chess.get(name)){selSq=name;renderBoard();return;}
-  selSq=null;if(ok)refreshRef=true;renderBoard();}
+  selSq=null;if(ok){refreshRef=true;stableCount=0;}renderBoard();}
 
 // ---------- editor ----------
 const pal=$('palette');
@@ -423,22 +496,22 @@ $('btnEditDone').onclick=()=>{
   if(at('e8')==='bk'){if(at('h8')==='br')c+='k';if(at('a8')==='br')c+='q';}
   fen+=' '+$('editTurn').value+' '+(c||'-')+' - 0 1';
   const v=chess.validate_fen(fen);if(!v.valid){alert('الوضع غير صحيح: '+v.error);return;}
-  chess.load(fen);history=[];lastMove=null;suggestion=null;editMode=false;$('editBox').classList.add('hide');refreshRef=true;renderBoard();afterMove();};
+  chess.load(fen);history=[];lastMove=null;suggestion=null;editMode=false;$('editBox').classList.add('hide');refreshRef=true;stableCount=0;renderBoard();afterMove();};
 
 // ---------- buttons ----------
 $('myColor').onchange=e=>{myColor=e.target.value;suggestion=null;renderBoard();afterMove();};
-$('btnStart').onclick=()=>{running=true;refreshRef=true;autoOrient=true;stableCount=0;prev=null;$('btnStart').classList.add('hide');$('btnStop').classList.remove('hide');
+$('btnStart').onclick=()=>{running=true;refreshRef=true;stableCount=0;autoOrient=true;stableCount=0;prev=null;$('btnStart').classList.add('hide');$('btnStop').classList.remove('hide');
   pill('يأخذ صورة مرجعية…','warn');hint('ثبّت الجوال ثانية وحدة…');if(!engine)initEngine();afterMove();setTimeout(()=>hint('يراقب — العب عادي'),1500);};
 $('btnStop').onclick=()=>{running=false;$('btnStart').classList.remove('hide');$('btnStop').classList.add('hide');pill('متوقف');};
 $('btnRef').onclick=()=>{refreshRef=true;stableCount=0;pill('يحدّث المرجع…','warn');};
-$('btnUndo').onclick=()=>{if(chess.undo()){history.pop();const h=chess.history({verbose:true});lastMove=h[h.length-1]||null;suggestion=null;refreshRef=true;renderBoard();afterMove();}};
-$('btnNew').onclick=()=>{chess.reset();history=[];lastMove=null;suggestion=null;refreshRef=true;renderBoard();afterMove();};
+$('btnUndo').onclick=()=>{closeChoices();if(chess.undo()){history.pop();const h=chess.history({verbose:true});lastMove=h[h.length-1]||null;suggestion=null;refreshRef=true;stableCount=0;renderBoard();afterMove();}};
+$('btnNew').onclick=()=>{closeChoices();chess.reset();history=[];lastMove=null;suggestion=null;refreshRef=true;stableCount=0;renderBoard();afterMove();};
 
 function loop(){draw();requestAnimationFrame(loop);}
 renderBoard();requestAnimationFrame(loop);
 setInterval(()=>{try{process(performance.now());}catch(e){console.error(e);busy=false;}},40);
 initCV();
-window.__dbg={get chess(){return chess},get H(){return H},get tracked(){return tracked},get inl(){return trackInl},get cvOK(){return cvOK},get tpl(){return tpl},setFlip(v){flip=v;trackC=null;}};
+window.__dbg={get chess(){return chess},get H(){return H},get tracked(){return tracked},get inl(){return trackInl},get cvOK(){return cvOK},get tpl(){return tpl},setFlip(v){flip=v;trackC=null;},setCorners(c){corners=c;rebuildManual();}};
 </script>
 </body>
 </html>
